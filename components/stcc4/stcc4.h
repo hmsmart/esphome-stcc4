@@ -18,6 +18,7 @@ class STCC4Component final : public PollingComponent, public sensirion_common::S
   SUB_SENSOR(co2)
   SUB_SENSOR(temperature)
   SUB_SENSOR(humidity)
+  SUB_SENSOR(crc_error_count)
   // Input sensors for compensation
   SUB_SENSOR(temperature_source)
   SUB_SENSOR(humidity_source)
@@ -48,8 +49,9 @@ class STCC4Component final : public PollingComponent, public sensirion_common::S
   void begin_single_shot_();
   bool sleep_();
   bool read_words_(uint16_t command, uint16_t *words, uint8_t count);
+  bool read_response_(uint16_t *words, uint8_t count);
   void read_measurement_(uint8_t attempt = 1, bool crc_failed = false);
-  void publish_measurement_(const uint16_t *raw_data);
+  bool publish_measurement_(const uint16_t *raw_data);
   void set_error_(const char *error);
   const char *bus_error_() const;
   bool apply_compensation_(bool force);
@@ -59,6 +61,7 @@ class STCC4Component final : public PollingComponent, public sensirion_common::S
   MeasurementMode measurement_mode_{MeasurementMode::CONTINUOUS};
 
   uint32_t last_measurement_ms_{0};
+  uint32_t crc_error_count_{0};
   uint16_t temperature_in_ticks_{0};
   uint16_t humidity_in_ticks_{0};
   uint16_t ambient_pressure_in_pa_2_{0};

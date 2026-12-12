@@ -62,6 +62,8 @@ struct Fixture : i2c::I2CBus {
   text_sensor::TextSensor status, error, test;
   uint16_t product = 0x018A, self_test = 0, ppm = 725, status_word = 0, fail_next_write = 0;
   unsigned nacks = 0, bad_crc = 0;
+  uint16_t bad_crc_command = 0;
+  bool lost_continuous_mode = false;
   std::vector<uint16_t> commands;
   std::vector<uint32_t> times;
   std::vector<uint16_t> pressures;
@@ -103,7 +105,10 @@ struct Fixture : i2c::I2CBus {
         case 0x3F86: ready_at = millis() + 1500; break;
         case 0x278C: ready_at = millis() + 360; break;
         case 0x219D: ready_at = millis() + 500; break;
-        case 0x218B: ready_at = millis(); break;
+        case 0x218B:
+          lost_continuous_mode = false;
+          ready_at = millis();
+          break;
         case 0xE016:
           assert(nw == 5);
           pressures.push_back(encode_uint16(tx[2], tx[3]));
@@ -123,6 +128,8 @@ struct Fixture : i2c::I2CBus {
       case 0x365B: reply = {0x0901, product, 1, 2, 3, 4}; break;
       case 0x278C: reply = {self_test}; break;
       case 0xEC05:
+        if (lost_continuous_mode)
+          return i2c::ERROR_NOT_ACKNOWLEDGED;
         if (!bad_crc && nacks) {
           --nacks;
           return i2c::ERROR_NOT_ACKNOWLEDGED;
@@ -138,7 +145,7 @@ struct Fixture : i2c::I2CBus {
       rx[2] = crc8(rx, 2, 0xFF, 0x31, true);
       rx += 3;
     }
-    if (bad_crc) {
+    if (bad_crc && (bad_crc_command == 0 || bad_crc_command == commands.back())) {
       --bad_crc;
       rx[-1] ^= 1;
     }
@@ -194,12 +201,67 @@ static void boot_diagnostics() {
   supply_fault.boot();
   assert(supply_fault.driver.is_failed() && supply_fault.test.state == "failed (0x0011)");
   Fixture retry;
+  sensor::Sensor crc_count;
+  retry.driver.set_crc_error_count_sensor(&crc_count);
   retry.bad_crc = 2;
   retry.driver.set_self_test_on_boot(false);
   retry.boot();
   assert(!retry.driver.is_failed() && retry.test.state == "disabled");
+  assert(crc_count.state == 2);
   assert(std::count(retry.commands.begin(), retry.commands.end(), 0x365B) == 3);
   assert(std::count(retry.commands.begin(), retry.commands.end(), 0x278C) == 0);
+}
+
+static void prolonged_startup_failure() {
+  Fixture f;
+  f.bad_crc_command = 0x365B;
+  f.bad_crc = 4;
+  f.boot();
+  assert(!f.driver.is_failed() && polling && f.test.state == "passed (0x0000)");
+  std::vector<uint32_t> backoffs;
+  for (size_t i = 1; i < f.commands.size(); ++i) {
+    // Measure from the end of the 1 ms product ID read to the next STOP.
+    if (f.commands[i - 1] == 0x365B && f.commands[i] == 0x3F86)
+      backoffs.push_back(f.times[i] - f.times[i - 1] - 1);
+  }
+  assert((backoffs == std::vector<uint32_t>{250, 250, 30000, 30000}));
+  f.poll();
+  assert(f.co2.state == 725 && f.error.state == "none");
+}
+
+static void crc_diagnostics() {
+  Fixture f;
+  sensor::Sensor counter;
+  std::vector<float> readings;
+  counter.add_on_state_callback([&readings](float value) { readings.push_back(value); });
+  f.driver.set_crc_error_count_sensor(&counter);
+  f.bad_crc_command = 0x278C;  // Corrupt the first self-test response.
+  f.bad_crc = 1;
+  f.boot();
+  assert((readings == std::vector<float>{0, 1}));
+  assert(f.test.state == "passed (0x0000)");
+
+  f.bad_crc_command = 0xEC05;
+  f.bad_crc = 2;  // Both attempts count even though the third read succeeds.
+  f.poll();
+  assert(counter.state == 3 && f.co2.state == 725 && f.error.state == "none");
+  f.bad_crc = 1;
+  f.nacks = 2;
+  f.poll();
+  assert(counter.state == 4 && f.error.state == "crc_mismatch");
+  f.bad_crc = 3;
+  f.poll();
+  assert(counter.state == 7 && f.error.state == "crc_mismatch");
+  f.nacks = 3;
+  f.poll();  // Third failed cycle restarts the sensor.
+  assert(f.commands.back() == 0x218B && f.error.state == "communication_failed");
+  f.ppm = 0xFFFF;
+  f.poll();
+  assert(f.error.state == "measurement_invalid");
+  f.ppm = 710;
+  f.poll();
+  assert(f.co2.state == 710 && f.error.state == "none");
+  assert((readings == std::vector<float>{0, 1, 2, 3, 4, 5, 6, 7}));
 }
 
 static void continuous(bool dynamic_pressure) {
@@ -232,7 +294,8 @@ static void continuous(bool dynamic_pressure) {
   f.poll();  // A good sample breaks the failed-cycle streak.
   assert(!f.driver.status_has_warning());
 
-  f.nacks = 9;
+  // The device keeps acknowledging commands but has no data until START succeeds.
+  f.lost_continuous_mode = true;
   if (!dynamic_pressure)
     f.fail_next_write = 0x218B;  // First restart fails. Expect a 5 s backoff, then another STOP.
   auto base = f.commands.size();
@@ -270,6 +333,51 @@ static void continuous(bool dynamic_pressure) {
     f.drain();
     assert((f.pressures == std::vector<uint16_t>{50625, 50625, 50650}));
   }
+}
+
+static void invalid_co2_recovery() {
+  Fixture f;
+  f.driver.set_ambient_pressure_compensation(993);
+  f.boot();
+  f.poll();
+  f.ppm = 0xFFFF;
+  f.poll();
+  f.poll();
+  f.ppm = 390;  // A real sample, including bypass, breaks the streak.
+  f.poll();
+  assert(f.co2.state == 390 && f.error.state == "none");
+
+  f.commands.clear();
+  f.ppm = 379;
+  f.poll();
+  f.ppm = 32001;
+  f.poll();
+  f.ppm = 0xFFFF;
+  f.poll();
+  // A CRC-valid frame consumes the sample. Count one failure without rereading it.
+  assert((f.commands == std::vector<uint16_t>{0xEC05, 0xEC05, 0xEC05, 0x3F86, 0xE016, 0x218B}));
+  assert(f.co2.state == 390 && f.error.state == "measurement_invalid");
+  assert((f.pressures == std::vector<uint16_t>{49650, 49650}));
+  f.ppm = 780;
+  f.poll();
+  assert(f.co2.state == 780 && f.error.state == "none" && !f.driver.status_has_warning());
+
+  // A missing sample followed by two unusable frames is still three failed polls.
+  f.nacks = 3;
+  f.poll();
+  f.ppm = 0;
+  f.poll();
+  f.poll();
+  assert(f.commands.back() == 0x218B && f.pressures.size() == 3);
+
+  Fixture temperature_only;
+  temperature_only.driver.set_co2_sensor(nullptr);
+  temperature_only.driver.set_temperature_sensor(&temperature_only.temperature);
+  temperature_only.boot();
+  temperature_only.ppm = 0xFFFF;
+  for (int i = 0; i < 3; ++i)
+    temperature_only.poll();
+  assert(temperature_only.commands.back() == 0xEC05 && temperature_only.temperature.state == 25.f);
 }
 
 static void external_compensation() {
@@ -321,10 +429,17 @@ static void single_shot() {
   f.poll();
   assert((f.commands == std::vector<uint16_t>{0x00, 0xE000, 0xE016, 0x219D, 0xEC05, 0xEC05, 0xEC05, 0x3650}));
   assert((f.pressures == std::vector<uint16_t>{50650, 50650}) && f.driver.status_has_warning());
+  f.ppm = 0xFFFF;
+  for (int i = 0; i < 3; ++i)
+    f.poll();
+  assert(f.commands.back() == 0x3650 && std::count(f.commands.begin(), f.commands.end(), 0x218B) == 0);
 }
 
 int main() {
   boot_diagnostics();
+  invalid_co2_recovery();
+  prolonged_startup_failure();
+  crc_diagnostics();
   continuous(false);
   continuous(true);
   external_compensation();

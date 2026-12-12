@@ -39,7 +39,8 @@ static constexpr uint32_t SELF_TEST_TIME_MS = 360 + 1;
 static constexpr uint32_t COMMAND_TIME_US = 1000;
 static constexpr uint8_t READ_ATTEMPTS = 3;
 static constexpr uint8_t STALL_CYCLES = 3;
-static constexpr uint8_t SETUP_ATTEMPTS = 3;
+static constexpr uint8_t FAST_SETUP_ATTEMPTS = 3;
+static constexpr uint32_t SETUP_BACKOFF_MS = 30000;
 static constexpr uint16_t STATUS_TESTING = 0x0040;  // Byte 10, second most significant bit (3.4.13)
 
 // D1 section 3.5. Round to the nearest tick, including 50% RH -> 0x72b0.
@@ -89,11 +90,14 @@ void STCC4Component::set_error_(const char *error) {
 
 void STCC4Component::setup() {
   this->stop_poller();
+  if (this->crc_error_count_sensor_ != nullptr)
+    this->crc_error_count_sensor_->publish_state(this->crc_error_count_);
   this->set_timeout(100, [this]() { this->begin_setup_(); });  // power-up time, D1 table 6
 }
 
 void STCC4Component::begin_setup_() {
-  this->setup_attempts_++;
+  if (this->setup_attempts_ < FAST_SETUP_ATTEMPTS)
+    ++this->setup_attempts_;
   // The ESP may have restarted while the STCC4 was measuring or asleep. Don't require
   // STOP to be acknowledged. The product ID read confirms the device reached idle.
   this->write_command(STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT);
@@ -105,12 +109,11 @@ void STCC4Component::begin_setup_() {
 
 void STCC4Component::retry_setup_() {
   this->set_error_(this->bus_error_());
-  if (this->setup_attempts_ >= SETUP_ATTEMPTS) {
-    this->mark_failed(LOG_STR("STCC4 setup failed after retries"));
-    return;
-  }
-  ESP_LOGW(TAG, "Setup attempt %u failed, retrying", this->setup_attempts_);
-  this->set_timeout(250, [this]() { this->begin_setup_(); });
+  // A late sensor or transient bus fault can clear without a reboot. Keep the
+  // poller stopped until identification, self-test and setup have succeeded.
+  const uint32_t retry_ms = this->setup_attempts_ < FAST_SETUP_ATTEMPTS ? 250 : SETUP_BACKOFF_MS;
+  ESP_LOGW(TAG, "Setup communication failed, retrying in %" PRIu32 " ms", retry_ms);
+  this->set_timeout(retry_ms, [this]() { this->begin_setup_(); });
 }
 
 // Product ID and measurement reads both require a full 1 ms between the
@@ -119,7 +122,18 @@ bool STCC4Component::read_words_(uint16_t command, uint16_t *words, uint8_t coun
   if (!this->write_command(command))
     return false;
   delayMicroseconds(COMMAND_TIME_US);
-  return this->read_data(words, count);
+  return this->read_response_(words, count);
+}
+
+// Count each rejected response once, including reads recovered by a retry.
+bool STCC4Component::read_response_(uint16_t *words, uint8_t count) {
+  if (this->read_data(words, count))
+    return true;
+  if (this->last_error_ == i2c::ERROR_CRC && this->crc_error_count_sensor_ != nullptr) {
+    ++this->crc_error_count_;
+    this->crc_error_count_sensor_->publish_state(this->crc_error_count_);
+  }
+  return false;
 }
 
 void STCC4Component::identify_() {
@@ -155,7 +169,7 @@ void STCC4Component::identify_() {
 
 void STCC4Component::read_self_test_() {
   uint16_t result;
-  if (!this->read_data(result)) {
+  if (!this->read_response_(&result, 1)) {
     this->retry_setup_();
     return;
   }
@@ -259,6 +273,7 @@ void STCC4Component::dump_config() {
   LOG_SENSOR("  ", "CO2", this->co2_sensor_);
   LOG_SENSOR("  ", "Temperature", this->temperature_sensor_);
   LOG_SENSOR("  ", "Humidity", this->humidity_sensor_);
+  LOG_SENSOR("  ", "CRC error count", this->crc_error_count_sensor_);
 #ifdef USE_TEXT_SENSOR
   LOG_TEXT_SENSOR("  ", "Status", this->status_text_sensor_);
   LOG_TEXT_SENSOR("  ", "Last error", this->last_error_text_sensor_);
@@ -320,11 +335,12 @@ bool STCC4Component::sleep_() {
 
 void STCC4Component::read_measurement_(uint8_t attempt, bool crc_failed) {
   const bool continuous = this->measurement_mode_ == MeasurementMode::CONTINUOUS;
+  bool usable = false;
 
   uint16_t raw_data[4];
   if (this->read_words_(STCC4_CMD_READ_MEASUREMENT, raw_data, 4)) {
-    this->failed_cycles_ = 0;
-    this->publish_measurement_(raw_data);
+    // Even an invalid CO2 reading consumes the sample. Wait for the next poll.
+    usable = this->publish_measurement_(raw_data);
     if (continuous && !this->apply_compensation_(false))
       this->set_error_(this->bus_error_());
   } else {
@@ -337,16 +353,17 @@ void STCC4Component::read_measurement_(uint8_t attempt, bool crc_failed) {
     }
     this->set_error_(crc_failed ? "crc_mismatch" : "communication_failed");
     ESP_LOGW(TAG, "Measurement unavailable after %u attempts", READ_ATTEMPTS);
-    // Count complete cycles only. Unnecessary restarts reset the initial bypass
-    // and postpone the first ASC state save (section 1.1.4).
-    if (continuous && ++this->failed_cycles_ >= STALL_CYCLES) {
+  }
+  if (continuous) {
+    // Count complete cycles only. A valid CRC alone doesn't mean CO2 is usable.
+    if (usable) {
+      this->failed_cycles_ = 0;
+    } else if (++this->failed_cycles_ >= STALL_CYCLES) {
       ESP_LOGW(TAG, "Restarting continuous measurement after %u failed cycles", this->failed_cycles_);
       this->failed_cycles_ = 0;
       this->restart_continuous_();
       return;
     }
-  }
-  if (continuous) {
     this->last_measurement_ms_ = millis();
   } else {
     this->sleep_();
@@ -354,7 +371,7 @@ void STCC4Component::read_measurement_(uint8_t attempt, bool crc_failed) {
   this->busy_ = false;
 }
 
-void STCC4Component::publish_measurement_(const uint16_t *raw_data) {
+bool STCC4Component::publish_measurement_(const uint16_t *raw_data) {
   const uint16_t status = raw_data[3];
 #ifdef USE_TEXT_SENSOR
   if (this->status_text_sensor_ != nullptr) {
@@ -375,6 +392,7 @@ void STCC4Component::publish_measurement_(const uint16_t *raw_data) {
   if (this->humidity_sensor_ != nullptr)
     this->humidity_sensor_->publish_state(humidity_in_ticks_to_percent(raw_data[2]));
   this->set_error_(valid ? nullptr : "measurement_invalid");
+  return valid || this->co2_sensor_ == nullptr;
 }
 
 void STCC4Component::set_ambient_pressure_compensation(float pressure_in_hpa) {

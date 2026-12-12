@@ -19,6 +19,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config["measurement_mode"], "continuous")
         self.assertEqual(config["update_interval"].total_milliseconds, 60_000)
         self.assertTrue(config["self_test_on_boot"])
+        self.assertNotIn("crc_error_count", config)
         alternate = sensor({"address": 0x65, "self_test_on_boot": False})
         self.assertFalse(alternate["self_test_on_boot"])
         with self.assertRaises(cv.Invalid):
@@ -57,6 +58,13 @@ class ConfigTest(unittest.TestCase):
         sensor(sources)
         with self.assertRaises(cv.Invalid):
             sensor({**sources, "ambient_pressure_compensation": 993})
+
+    def test_crc_error_count(self):
+        config = sensor({"crc_error_count": {"name": "STCC4 CRC Errors"}})
+        counter = config["crc_error_count"]
+        self.assertEqual(counter["entity_category"], "diagnostic")
+        self.assertEqual(counter["accuracy_decimals"], 0)
+        self.assertEqual(counter["state_class"], "total_increasing")
 
     def test_diagnostics_can_be_selected_individually(self):
         with self.assertRaises(cv.Invalid):

@@ -17,11 +17,14 @@ from esphome.const import (
     DEVICE_CLASS_CARBON_DIOXIDE,
     DEVICE_CLASS_HUMIDITY,
     DEVICE_CLASS_TEMPERATURE,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    ICON_COUNTER,
     ICON_MOLECULE_CO2,
     ICON_THERMOMETER,
     ICON_WATER_PERCENT,
     SCHEDULER_DONT_RUN,
     STATE_CLASS_MEASUREMENT,
+    STATE_CLASS_TOTAL_INCREASING,
     UNIT_CELSIUS,
     UNIT_PARTS_PER_MILLION,
     UNIT_PERCENT,
@@ -31,6 +34,7 @@ from esphome.types import ConfigType
 DEPENDENCIES = ["i2c"]
 AUTO_LOAD = ["sensirion_common"]
 
+CONF_CRC_ERROR_COUNT = "crc_error_count"
 CONF_SELF_TEST_ON_BOOT = "self_test_on_boot"
 
 stcc4_ns = cg.esphome_ns.namespace("stcc4")
@@ -112,6 +116,12 @@ CONFIG_SCHEMA = (
                 device_class=DEVICE_CLASS_HUMIDITY,
                 state_class=STATE_CLASS_MEASUREMENT,
             ),
+            cv.Optional(CONF_CRC_ERROR_COUNT): sensor.sensor_schema(
+                icon=ICON_COUNTER,
+                accuracy_decimals=0,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                state_class=STATE_CLASS_TOTAL_INCREASING,
+            ),
             cv.Inclusive(CONF_TEMPERATURE_SOURCE, "rht_compensation"): cv.use_id(
                 sensor.Sensor
             ),
@@ -149,6 +159,7 @@ async def to_code(config: ConfigType) -> None:
     await sensors(CONF_CO2, var.set_co2_sensor)
     await sensors(CONF_TEMPERATURE, var.set_temperature_sensor)
     await sensors(CONF_HUMIDITY, var.set_humidity_sensor)
+    await sensors(CONF_CRC_ERROR_COUNT, var.set_crc_error_count_sensor)
 
     for key, setter in (
         (CONF_TEMPERATURE_SOURCE, var.set_temperature_source_sensor),

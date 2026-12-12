@@ -32,6 +32,8 @@ sensor:
       name: STCC4 Temperature
     humidity:
       name: STCC4 Humidity
+    crc_error_count:
+      name: STCC4 CRC Errors
     measurement_mode: continuous
     update_interval: 10s
     self_test_on_boot: true

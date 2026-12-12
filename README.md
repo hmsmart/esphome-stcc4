@@ -28,6 +28,8 @@ sensor:
       name: Temperature
     humidity:
       name: Humidity
+    crc_error_count:
+      name: STCC4 CRC Errors
     update_interval: 10s
 
 text_sensor:
@@ -54,7 +56,13 @@ A 5–10s interval gives a quick response to stalls without frequent bus traffic
 
 The driver waits at least one second after START or a completed read cycle.
 An early read can be NACKed while the next sample is still in progress. ESPHome
-retries twice at 150 ms intervals. Any successful read clears the failed-cycle count.
+retries twice at 150 ms intervals. If all three attempts fail, the poll counts
+as one failed cycle.
+
+When a CO₂ sensor is configured, a response with a valid CRC but a CO₂ value
+outside 380–32000 ppm also counts as one failed cycle. The driver still publishes
+temperature and humidity and waits for the next poll because the read consumed
+the sample. A usable reading clears the streak, including the 390 ppm bypass.
 
 After **three consecutive failed cycles** the driver sends STOP to the STCC4,
 waits 1.5s, restores compensation and sends START. A failed restart is retried
@@ -99,10 +107,20 @@ Restoring the configured values on wake covers both cases.
 ## Startup and diagnostics
 
 The driver verifies product ID `0x0901018A` and runs an idle self-test before
-measuring. It retries communication failures up to three setup attempts.
+measuring. On communication or CRC errors it waits 250 ms before the second
+and third setup attempts, then 30 s between attempts until the sensor responds.
+Polling starts only after setup succeeds. A wrong product ID or a reported
+self-test fault still stops initialization.
 The test requires stable power and environmental conditions and takes about
 360 ms. Use `self_test_on_boot: false` to skip it. With the test disabled,
 only configure external temperature and humidity if the STCC4 has no attached SHT4x.
+
+The optional `crc_error_count` sensor starts at zero on each ESP boot. It
+counts one error per response rejected by the CRC check during identification,
+self-test or measurement. Two corrupt responses followed by a good measurement
+add two to the count while `last_error` stays at `none`. NACKs and readings with
+valid CRCs but invalid CO₂ values leave the count unchanged. Restarting the
+STCC4 preserves the count. Home Assistant receives a `total_increasing` diagnostic.
 
 All three text sensors are optional. Omit the entire `text_sensor` block if unused.
 
