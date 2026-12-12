@@ -1,383 +1,450 @@
+// Adapted from ESPHome 2026.11.3 with recovery and optional diagnostics (see THIRD_PARTY.md).
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+
 #include "stcc4.h"
 #include "esphome/core/hal.h"
-#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
-namespace esphome {
-namespace stcc4 {
+namespace esphome::stcc4 {
 
-static const char *const TAG = "stcc4";
+ESPHOME_LOG_TAG(TAG, "stcc4");
 
 // I2C Commands
-static const uint16_t STCC4_CMD_START_CONTINUOUS_MEASUREMENT = 0x218b;
-static const uint16_t STCC4_CMD_READ_MEASUREMENT = 0xec05;
-static const uint16_t STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT = 0x3f86;
-static const uint16_t STCC4_CMD_MEASURE_SINGLE_SHOT = 0x219d;
-static const uint16_t STCC4_CMD_GET_PRODUCT_ID = 0x365b;
-static const uint16_t STCC4_CMD_SET_RHT_COMPENSATION = 0xe000;
-static const uint16_t STCC4_CMD_SET_PRESSURE_COMPENSATION = 0xe016;
-static const uint16_t STCC4_CMD_ENTER_SLEEP_MODE = 0x3650;
-// Exit sleep is an 8-bit command (single byte 0x00), not 16-bit
-static const uint8_t STCC4_CMD_EXIT_SLEEP_MODE = 0x00;
+static constexpr uint16_t STCC4_CMD_START_CONTINUOUS_MEASUREMENT = 0x218b;
+static constexpr uint16_t STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT = 0x3f86;
+static constexpr uint16_t STCC4_CMD_MEASURE_SINGLE_SHOT = 0x219d;
+static constexpr uint16_t STCC4_CMD_READ_MEASUREMENT = 0xec05;
+static constexpr uint16_t STCC4_CMD_GET_PRODUCT_ID = 0x365b;
+static constexpr uint16_t STCC4_CMD_SET_RHT_COMPENSATION = 0xe000;
+static constexpr uint16_t STCC4_CMD_SET_PRESSURE_COMPENSATION = 0xe016;
+static constexpr uint16_t STCC4_CMD_ENTER_SLEEP_MODE = 0x3650;
+static constexpr uint16_t STCC4_CMD_PERFORM_SELF_TEST = 0x278c;
 
-// Datasheet 3.4.2: stop_continuous_measurement execution time is 1200 ms, during which the sensor
-// does not acknowledge its address. The margin covers scheduler jitter.
-static const uint32_t STCC4_STOP_TIME_MS = 1500;
-// Datasheet 3.4.8: exit_sleep_mode execution time
-static const uint32_t STCC4_WAKEUP_TIME_MS = 5;
-// Datasheet 3.4.6: measure_single_shot execution time is 500 ms; the margin keeps the common path
-// off the exact boundary so a ready measurement is not missed by scheduler jitter alone
-static const uint32_t STCC4_SINGLE_SHOT_TIME_MS = 550;
+// Exit sleep is an 8-bit command (single byte 0x00), not 16-bit
+static constexpr uint8_t STCC4_CMD_EXIT_SLEEP_MODE = 0x00;
+
+static constexpr uint32_t STCC4_PRODUCT_ID = 0x0901018a;
+
+// D1 sections 3.4.1–3.4.3. Keep the recovery branch's margin over the 1200 ms STOP time.
+static constexpr uint32_t STOP_TIME_MS = 1500;
+static constexpr uint32_t SAMPLE_TIME_MS = 1000;
+static constexpr uint32_t RETRY_DELAY_MS = 150;
+// Allow a millisecond for scheduler clock granularity (sections 3.4.8 and 3.4.12).
+static constexpr uint32_t WAKE_TIME_MS = 5 + 1;
+static constexpr uint32_t SELF_TEST_TIME_MS = 360 + 1;
+// ESPHome 2026.10's delay(1) may only wait for the next FreeRTOS tick.
+static constexpr uint32_t COMMAND_TIME_US = 1000;
+static constexpr uint8_t READ_ATTEMPTS = 3;
+static constexpr uint8_t STALL_CYCLES = 3;
+static constexpr uint8_t SETUP_ATTEMPTS = 3;
+static constexpr uint16_t STATUS_TESTING = 0x0040;  // Byte 10, second most significant bit (3.4.13)
+
+// D1 section 3.5. Round to the nearest tick, including 50% RH -> 0x72b0.
+constexpr uint16_t temperature_in_c_to_ticks(float temperature_in_c) {
+  return uint16_t((std::clamp(temperature_in_c, -45.f, 130.f) + 45.f) * 65535.f / 175.f + 0.5f);
+}
+
+constexpr float temperature_in_ticks_to_c(uint16_t temperature_in_ticks) {
+  return temperature_in_ticks * 175.f / 65535.f - 45.f;
+}
+
+constexpr uint16_t humidity_in_percent_to_ticks(float humidity_in_percent) {
+  return uint16_t((std::clamp(humidity_in_percent, 0.f, 100.f) + 6.f) * 65535.f / 125.f + 0.5f);
+}
+
+constexpr float humidity_in_ticks_to_percent(uint16_t humidity_in_ticks) {
+  return humidity_in_ticks * 125.f / 65535.f - 6.f;
+}
+
+constexpr uint16_t pressure_in_hpa_to_pa_2(float pressure_in_hpa) {
+  return uint16_t(std::clamp(pressure_in_hpa, 400.f, 1100.f) * 50.f + 0.5f);
+}
+
+constexpr float pressure_in_pa_2_to_hpa(uint16_t pressure_in_pa_2) { return pressure_in_pa_2 / 50.f; }
+
+#ifdef USE_TEXT_SENSOR
+static void publish_if_changed(text_sensor::TextSensor *sensor, const char *value) {
+  if (sensor != nullptr && sensor->get_raw_state() != value)
+    sensor->publish_state(value);
+}
+#endif
+
+const char *STCC4Component::bus_error_() const {
+  return this->last_error_ == i2c::ERROR_CRC ? "crc_mismatch" : "communication_failed";
+}
+
+void STCC4Component::set_error_(const char *error) {
+  if (error != nullptr) {
+    this->status_set_warning();
+  } else {
+    this->status_clear_warning();
+  }
+#ifdef USE_TEXT_SENSOR
+  publish_if_changed(this->last_error_text_sensor_, error == nullptr ? "none" : error);
+#endif
+}
 
 void STCC4Component::setup() {
-  ESP_LOGCONFIG(TAG, "Setting up STCC4...");
+  this->stop_poller();
+  this->set_timeout(100, [this]() { this->begin_setup_(); });  // power-up time, D1 table 6
+}
 
-  // Unconditionally stop any running measurement from a previous boot
+void STCC4Component::begin_setup_() {
+  this->setup_attempts_++;
+  // The ESP may have restarted while the STCC4 was measuring or asleep. Don't require
+  // STOP to be acknowledged. The product ID read confirms the device reached idle.
   this->write_command(STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT);
+  this->set_timeout(STOP_TIME_MS, [this]() {
+    this->write_command(STCC4_CMD_EXIT_SLEEP_MODE);  // payload deliberately NACKed (3.4.8)
+    this->set_timeout(WAKE_TIME_MS, [this]() { this->identify_(); });
+  });
+}
 
-  this->set_timeout(STCC4_STOP_TIME_MS, [this]() {
-    // Wake sensor from sleep mode. Datasheet 3.4.8: the payload byte is deliberately not
-    // acknowledged, so write_command() reports failure even when the wake succeeds - there is
-    // nothing meaningful to check. The product ID read below is what confirms the sensor is awake.
-    this->write_command(STCC4_CMD_EXIT_SLEEP_MODE);
-    this->set_timeout(STCC4_WAKEUP_TIME_MS, [this]() {
-      // Read product ID to verify communication (6 words: 2 for product_id + 4 for serial)
-      uint16_t raw_product_id[6];
-      if (!this->get_register(STCC4_CMD_GET_PRODUCT_ID, raw_product_id, 6, 1)) {
-        ESP_LOGE(TAG, "Failed to read product ID");
-        this->mark_failed();
-        return;
+void STCC4Component::retry_setup_() {
+  this->set_error_(this->bus_error_());
+  if (this->setup_attempts_ >= SETUP_ATTEMPTS) {
+    this->mark_failed(LOG_STR("STCC4 setup failed after retries"));
+    return;
+  }
+  ESP_LOGW(TAG, "Setup attempt %u failed, retrying", this->setup_attempts_);
+  this->set_timeout(250, [this]() { this->begin_setup_(); });
+}
+
+// Product ID and measurement reads both require a full 1 ms between the
+// command and the read. read_data() checks each word's CRC and allows NACKs.
+bool STCC4Component::read_words_(uint16_t command, uint16_t *words, uint8_t count) {
+  if (!this->write_command(command))
+    return false;
+  delayMicroseconds(COMMAND_TIME_US);
+  return this->read_data(words, count);
+}
+
+void STCC4Component::identify_() {
+  uint16_t raw_product_id[6];
+  if (!this->read_words_(STCC4_CMD_GET_PRODUCT_ID, raw_product_id, 6)) {
+    this->retry_setup_();
+    return;
+  }
+  const uint32_t product_id = (uint32_t(raw_product_id[0]) << 16) | raw_product_id[1];
+  const uint64_t serial_number = (uint64_t(raw_product_id[2]) << 48) | (uint64_t(raw_product_id[3]) << 32) |
+                                 (uint64_t(raw_product_id[4]) << 16) | raw_product_id[5];
+  ESP_LOGD(TAG, "Product ID: 0x%08" PRIX32 ", Serial: 0x%016" PRIX64, product_id, serial_number);
+  if (product_id != STCC4_PRODUCT_ID) {
+    this->set_error_("unsupported_product");
+    this->mark_failed(LOG_STR("Unsupported product ID"));
+    return;
+  }
+
+  if (!this->self_test_on_boot_) {
+#ifdef USE_TEXT_SENSOR
+    publish_if_changed(this->self_test_result_text_sensor_, "disabled");
+#endif
+    this->finish_setup_();
+    return;
+  }
+  // D1 section 3.4.12: idle only. Keep this separate from runtime stall recovery.
+  if (!this->write_command(STCC4_CMD_PERFORM_SELF_TEST)) {
+    this->retry_setup_();
+    return;
+  }
+  this->set_timeout(SELF_TEST_TIME_MS, [this]() { this->read_self_test_(); });
+}
+
+void STCC4Component::read_self_test_() {
+  uint16_t result;
+  if (!this->read_data(result)) {
+    this->retry_setup_();
+    return;
+  }
+  const bool passed = result == 0 || result == 0x0010;
+#ifdef USE_TEXT_SENSOR
+  char value[20];
+  snprintf(value, sizeof(value), "%s (0x%04X)", passed ? "passed" : "failed", result);
+  publish_if_changed(this->self_test_result_text_sensor_, value);
+#endif
+  if (!passed) {
+    ESP_LOGE(TAG, "Self-test failed (0x%04X)", result);
+    if (result & 0x0001)
+      ESP_LOGE(TAG, "Supply voltage out of range");
+    if (result & 0x000e)
+      ESP_LOGE(TAG, "Debug field %u, contact Sensirion", (result >> 1) & 7);
+    if (result & 0x0060)
+      ESP_LOGE(TAG, "Memory error, power-cycle and repeat self-test");
+    this->set_error_("self_test_failed");
+    this->mark_failed(LOG_STR("STCC4 self-test failed"));
+    return;
+  }
+
+  ESP_LOGD(TAG, "Self-test passed (0x%04X)", result);
+  if (result == 0 && this->temperature_source_sensor_ != nullptr) {
+    // Section 3.4.4 prohibits host RHT writes when the STCC4 controls an SHT4x.
+    ESP_LOGW(TAG, "Onboard SHT4x detected, ignoring external temperature and humidity");
+    this->temperature_source_sensor_ = nullptr;
+    this->humidity_source_sensor_ = nullptr;
+  } else if (result == 0x0010 && this->temperature_source_sensor_ == nullptr) {
+    ESP_LOGW(TAG, "No onboard SHT4x or external RHT input, sensor will use 25 °C and 50 %%RH");
+  }
+  this->finish_setup_();
+}
+
+void STCC4Component::finish_setup_() {
+  if (this->measurement_mode_ == MeasurementMode::CONTINUOUS) {
+    if (!this->start_continuous_()) {
+      this->retry_setup_();
+      return;
+    }
+    // Coalesce paired T/RH publications. While busy the next poll picks up any changes.
+    for (auto *source :
+         {this->temperature_source_sensor_, this->humidity_source_sensor_, this->ambient_pressure_source_sensor_}) {
+      if (source != nullptr) {
+        source->add_on_state_callback([this](float) {
+          this->set_timeout("compensation", 1, [this]() {
+            if (!this->busy_ && !this->apply_compensation_(false))
+              this->set_error_(this->bus_error_());
+          });
+        });
       }
+    }
+  } else if (!this->sleep_()) {
+    this->retry_setup_();
+    return;
+  }
+  this->set_error_(nullptr);
+  this->busy_ = false;
+  this->start_poller();
+}
 
-      uint32_t product_id = (uint32_t(raw_product_id[0]) << 16) | raw_product_id[1];
-      uint64_t serial_number = (uint64_t(raw_product_id[2]) << 48) | (uint64_t(raw_product_id[3]) << 32) |
-                               (uint64_t(raw_product_id[4]) << 16) | raw_product_id[5];
-      ESP_LOGD(TAG, "Product ID: 0x%08" PRIX32 ", Serial: 0x%016" PRIX64, product_id, serial_number);
+bool STCC4Component::start_continuous_() {
+  // A sensor-only power cycle resets both compensation registers, even if our cached
+  // values and the current source readings still match (D1 sections 3.4.4 and 3.4.5).
+  if (!this->apply_compensation_(true) || !this->write_command(STCC4_CMD_START_CONTINUOUS_MEASUREMENT))
+    return false;
+  this->last_measurement_ms_ = millis();
+  return true;
+}
 
-      // Set initial pressure compensation if configured
-      if (this->ambient_pressure_ != 0) {
-        if (!this->update_ambient_pressure_compensation_(this->ambient_pressure_)) {
-          ESP_LOGE(TAG, "Failed to set ambient pressure compensation");
-          this->mark_failed();
-          return;
-        }
-      }
-
-      this->initialized_ = true;
-
-      if (this->measurement_mode_ == CONTINUOUS) {
-        this->start_measurement_();
-      } else {
-        // Park the sensor in sleep until the first update(). setup() left it in idle (55 uA) after
-        // the wake and product ID read; without this it would stay there until the first poll.
-        this->finish_measurement_();
-      }
-    });
+void STCC4Component::restart_continuous_() {
+  // START isn't legal during measurement. STOP first even when we suspect the
+  // device is already idle. No general-call reset: that also resets other chips.
+  this->write_command(STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT);
+  this->set_timeout(STOP_TIME_MS, [this]() {
+    if (!this->start_continuous_()) {
+      ESP_LOGW(TAG, "Continuous restart failed, retrying in 5 s");
+      this->set_error_(this->bus_error_());
+      this->set_timeout(5000, [this]() { this->restart_continuous_(); });
+      return;
+    }
+    // Keep the warning until a real measurement confirms recovery.
+    this->busy_ = false;
   });
 }
 
 void STCC4Component::dump_config() {
   ESP_LOGCONFIG(TAG, "STCC4:");
   LOG_I2C_DEVICE(this);
-  if (this->is_failed()) {
-    ESP_LOGW(TAG, ESP_LOG_MSG_COMM_FAIL);
-  }
   ESP_LOGCONFIG(TAG, "  Measurement mode: %s",
-                this->measurement_mode_ == CONTINUOUS ? "Continuous (1s)" : "Single shot");
-  if (this->ambient_pressure_source_ != nullptr) {
-    ESP_LOGCONFIG(TAG, "  Dynamic ambient pressure compensation using '%s'",
-                  this->ambient_pressure_source_->get_name().c_str());
-  } else if (this->ambient_pressure_ != 0) {
-    ESP_LOGCONFIG(TAG, "  Ambient pressure compensation: %" PRIu16 " hPa", this->ambient_pressure_);
-  }
-  if (this->temperature_source_ != nullptr) {
-    ESP_LOGCONFIG(TAG, "  Temperature compensation using '%s'", this->temperature_source_->get_name().c_str());
-  }
-  if (this->humidity_source_ != nullptr) {
-    ESP_LOGCONFIG(TAG, "  Humidity compensation using '%s'", this->humidity_source_->get_name().c_str());
+                this->measurement_mode_ == MeasurementMode::CONTINUOUS ? LOG_STR_LITERAL("Continuous (1s)")
+                                                                       : LOG_STR_LITERAL("Single shot"));
+  ESP_LOGCONFIG(TAG, "  Self-test on boot: %s", YESNO(this->self_test_on_boot_));
+  if (this->ambient_pressure_source_sensor_ != nullptr) {
+    ESP_LOGCONFIG(TAG, "  Dynamic ambient pressure compensation");
+  } else if (this->ambient_pressure_in_pa_2_ != 0) {
+    ESP_LOGCONFIG(TAG, "  Ambient pressure compensation: %.2f hPa",
+                  pressure_in_pa_2_to_hpa(this->ambient_pressure_in_pa_2_));
   }
   LOG_UPDATE_INTERVAL(this);
   LOG_SENSOR("  ", "CO2", this->co2_sensor_);
   LOG_SENSOR("  ", "Temperature", this->temperature_sensor_);
   LOG_SENSOR("  ", "Humidity", this->humidity_sensor_);
+#ifdef USE_TEXT_SENSOR
+  LOG_TEXT_SENSOR("  ", "Status", this->status_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Last error", this->last_error_text_sensor_);
+  LOG_TEXT_SENSOR("  ", "Self-test result", this->self_test_result_text_sensor_);
+#endif
 }
-
-static const uint8_t STCC4_READ_RETRIES = 2;   // 3 attempts total
-static const uint32_t STCC4_RETRY_DELAY = 150; // datasheet: retry after 150ms
-
-// Range the sensor accepts for pressure input, in hPa (datasheet 3.4.5: 40'000 - 110'000 Pa)
-static const float STCC4_MIN_PRESSURE_HPA = 400.0f;
-static const float STCC4_MAX_PRESSURE_HPA = 1100.0f;
-
-// Datasheet 3.4.6: longest single shot sampling interval the ASC algorithm tolerates
-static const uint32_t STCC4_MAX_GAP_MS = 600000;
-
-// Consecutive update cycles that must fail outright before continuous measurement is restarted
-static const uint8_t STCC4_STALL_CYCLES = 3;
 
 void STCC4Component::update() {
-  if (!this->initialized_) {
-    // Reachable from the component.update action, which can fire well before setup() finishes -
-    // an on_boot automation runs while the startup chain is still waiting out the stop command.
-    // Say so rather than returning silently, since the caller asked for a measurement explicitly.
-    ESP_LOGW(TAG, "Not initialized yet, measurement skipped");
+  // Also guards component.update actions during setup, read retries, sleep and recovery.
+  if (this->busy_) {
+    ESP_LOGD(TAG, "Update skipped while STCC4 is busy");
+    return;
+  }
+  this->busy_ = true;
+  const uint32_t elapsed = millis() - this->last_measurement_ms_;
+  if (this->measurement_mode_ == MeasurementMode::CONTINUOUS) {
+    // An early poll after START or a 150 ms retry must not consume the next
+    // cycle's retry budget. Schedule relative to the previous completed read.
+    if (elapsed < SAMPLE_TIME_MS) {
+      this->set_timeout(SAMPLE_TIME_MS - elapsed, [this]() { this->read_measurement_(); });
+    } else {
+      this->read_measurement_();
+    }
     return;
   }
 
-  if (this->restarting_) {
-    // A restart is mid-flight and the sensor is inside the stop command's execution time, where it
-    // does not acknowledge its address at all (datasheet 3.4.2). Reachable only when the update
-    // interval is shorter than the restart takes.
-    ESP_LOGD(TAG, "Restart in progress, measurement skipped");
-    return;
-  }
-
-  if (this->measurement_mode_ == CONTINUOUS) {
-    // The sensor is awake and measuring on its own 1 s schedule, and both compensation commands are
-    // executable during measurement (datasheet 3.4 table 10), so this is a straight read.
-    this->write_compensation_();
-    this->read_measurement_();
-    return;
-  }
-
-  // Datasheet 3.4.6 step 6: sampling slower than 600 s degrades the self-calibration algorithm.
-  // The config schema bounds update_interval, but it cannot see the cadence when polling is driven
-  // by the component.update action (update_interval: never), and it cannot account for a gap that
-  // opens up at runtime - a reboot, an offline stretch, a slow automation. Warn here instead.
-  // Unsigned subtraction is wraparound-safe; a zero timestamp means this is the first measurement.
-  const uint32_t now = millis();
-  if (this->last_measurement_time_ != 0 && now - this->last_measurement_time_ > STCC4_MAX_GAP_MS) {
-    ESP_LOGW(TAG, "%" PRIu32 " s since last measurement, self-calibration expects at most 600 s",
-             (now - this->last_measurement_time_) / 1000);
-  }
-  this->last_measurement_time_ = now;
-
-  // Single shot follows datasheet 3.4.6: wake -> measure -> read -> sleep. The sensor spends the
-  // interval between measurements in sleep (1 uA) rather than idle (55 uA).
-  //
-  // The exit_sleep_mode payload byte is deliberately not acknowledged (datasheet 3.4.8), so
-  // write_command() reports failure even on a successful wake - there is nothing to check.
   this->write_command(STCC4_CMD_EXIT_SLEEP_MODE);
-  this->set_timeout(STCC4_WAKEUP_TIME_MS, [this]() {
-    // Compensation has to be written while the sensor is awake. The values survive sleep
-    // (datasheet 3.4.7), so this only needs doing once per wake, not once per boot.
-    this->write_compensation_();
-
-    if (!this->write_command(STCC4_CMD_MEASURE_SINGLE_SHOT)) {
-      ESP_LOGW(TAG, "Failed to start single shot measurement");
-      this->status_set_warning();
-      this->finish_measurement_();  // do not strand the sensor in idle for the whole interval
-      return;
-    }
-    this->set_timeout(STCC4_SINGLE_SHOT_TIME_MS, [this]() { this->read_measurement_(); });
-  });
+  this->set_timeout(WAKE_TIME_MS, [this]() { this->begin_single_shot_(); });
 }
 
-void STCC4Component::write_compensation_() {
-  // Update RHT compensation from external sensors
-  this->update_rht_compensation_();
-
-  // Update pressure compensation from external sensor
-  if (this->ambient_pressure_source_ == nullptr) {
+void STCC4Component::begin_single_shot_() {
+  // Sleep retains compensation, but a sensor-only power loss between shots is
+  // indistinguishable from a normal wake and resets the registers to defaults.
+  if (!this->apply_compensation_(true) || !this->write_command(STCC4_CMD_MEASURE_SINGLE_SHOT)) {
+    ESP_LOGW(TAG, "Failed to start single shot measurement");
+    this->set_error_(this->bus_error_());
+    this->sleep_();
+    this->busy_ = false;
     return;
   }
-  float pressure = this->ambient_pressure_source_->state;
-  if (std::isnan(pressure)) {
-    return;
-  }
-
-  // Clamp before casting. This is a runtime value from another sensor, so it can be anything;
-  // a negative float converted to uint16_t is undefined behavior. The bounds are the range the
-  // sensor itself accepts (datasheet 3.4.5), which also keeps the hPa -> Pa/2 scaling in
-  // update_ambient_pressure_compensation_() from overflowing uint16_t.
-  uint16_t new_pressure = static_cast<uint16_t>(clamp(pressure, STCC4_MIN_PRESSURE_HPA, STCC4_MAX_PRESSURE_HPA));
-  if (new_pressure != this->ambient_pressure_) {
-    // Only cache on success - otherwise a single failed write would match on every later poll
-    // and permanently suppress the retry, leaving the sensor on a stale compensation value.
-    if (this->update_ambient_pressure_compensation_(new_pressure)) {
-      this->ambient_pressure_ = new_pressure;
-    }
-  }
+  const uint32_t now = millis();
+  const uint32_t gap = now - this->last_measurement_ms_;
+  if (this->last_measurement_ms_ != 0 &&
+      (gap > 600000 || (this->get_update_interval() == SCHEDULER_DONT_RUN && gap < 5000)))
+    ESP_LOGW(TAG, "Single-shot gap %" PRIu32 " ms is outside the 5–600 s interval recommended for ASC", gap);
+  this->last_measurement_ms_ = now;
+  this->set_timeout(550, [this]() { this->read_measurement_(); });  // 500 ms plus margin
 }
 
-void STCC4Component::finish_measurement_() {
-  // Continuous mode keeps the sensor running; only single shot returns it to sleep.
-  if (this->measurement_mode_ != SINGLE_SHOT) {
-    return;
-  }
-  // Datasheet 3.4.6 step 5. Compensation values and ASC state are retained across sleep (3.4.7),
-  // so nothing needs restoring on the next wake.
+bool STCC4Component::sleep_() {
   if (!this->write_command(STCC4_CMD_ENTER_SLEEP_MODE)) {
     ESP_LOGW(TAG, "Failed to enter sleep mode");
+    this->set_error_(this->bus_error_());
+    return false;
   }
+  delayMicroseconds(COMMAND_TIME_US);
+  return true;
 }
 
-void STCC4Component::read_measurement_() {
-  this->read_retries_left_ = STCC4_READ_RETRIES;
-  this->attempt_read_measurement_();
-}
+void STCC4Component::read_measurement_(uint8_t attempt, bool crc_failed) {
+  const bool continuous = this->measurement_mode_ == MeasurementMode::CONTINUOUS;
 
-void STCC4Component::attempt_read_measurement_() {
-  if (this->try_read_measurement_()) {
-    this->failed_cycles_ = 0;
-    this->finish_measurement_();
-    return;
-  }
-
-  if (this->read_retries_left_ == 0) {
-    ESP_LOGW(TAG, "Failed to read measurement data after %u attempts", STCC4_READ_RETRIES + 1);
-    this->status_set_warning();
-    this->finish_measurement_();  // give up on the reading, but still release the sensor
-    this->check_measurement_stalled_();
-    return;
-  }
-
-  ESP_LOGD(TAG, "Measurement read failed, %u retries left", this->read_retries_left_);
-  this->read_retries_left_--;
-  this->set_timeout(STCC4_RETRY_DELAY, [this]() { this->attempt_read_measurement_(); });
-}
-
-void STCC4Component::check_measurement_stalled_() {
-  // Only continuous mode has measurement state that can be lost. Single shot issues its own measure
-  // command every cycle, so a failure there is not something restarting would repair.
-  if (this->measurement_mode_ != CONTINUOUS) {
-    return;
-  }
-
-  if (++this->failed_cycles_ < STCC4_STALL_CYCLES) {
-    return;
-  }
-
-  // Deliberately waits for several consecutive failed cycles rather than reacting to the first.
-  // Restarting reinitializes the bypass phase and the timer for the first ASC state save while the
-  // sensor is within its first hour of operation (datasheet 1.1.4), so a transient bus problem that
-  // triggered a restart every cycle would pin the sensor at its 390 ppm bypass output and stop it
-  // ever calibrating - a worse and much quieter failure than the one being recovered from.
-  ESP_LOGW(TAG, "No measurement data for %u consecutive cycles, restarting continuous measurement",
-           this->failed_cycles_);
-  this->failed_cycles_ = 0;
-  this->restart_measurement_();
-}
-
-void STCC4Component::restart_measurement_() {
-  // start_continuous_measurement is not executable during measurement (datasheet 3.4 table 10) and
-  // the sensor's actual state is unknown here - it may be idle, or still measuring but unable to
-  // deliver. Stop first, which is the same sequence setup() uses to reach a known state.
-  this->restarting_ = true;
-  this->write_command(STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT);
-  this->set_timeout(STCC4_STOP_TIME_MS, [this]() {
-    this->restarting_ = false;
-
-    // One of the things that strands a measurement is the sensor losing power on its own, and a
-    // power cycle resets pressure compensation to the 101'300 Pa default (datasheet 3.4.5). A
-    // configured static value is written once in setup() and never again, so without this it would
-    // be silently lost exactly when the sensor most needs restoring. A source-driven value repairs
-    // itself on the next poll, and RHT is rewritten every cycle, so neither needs handling here.
-    if (this->ambient_pressure_source_ == nullptr && this->ambient_pressure_ != 0) {
-      this->update_ambient_pressure_compensation_(this->ambient_pressure_);
-    }
-
-    this->start_measurement_();
-  });
-}
-
-bool STCC4Component::try_read_measurement_() {
-  // Read measurement data: 4 words (CO2, temperature, humidity, status)
-  //
-  // Deliberately split instead of using get_register(): the sensor NACKs the read whenever no
-  // measurement is available yet (datasheet 3.4.3), which is an expected part of the poll/retry
-  // cycle, and get_register() logs every one of those at ERROR level. write_command()/read_data()
-  // issue exactly the same bus traffic without the noise.
   uint16_t raw_data[4];
-  if (!this->write_command(STCC4_CMD_READ_MEASUREMENT)) {
-    // The sensor did not acknowledge its address - a real bus problem, not just "no data yet"
-    ESP_LOGD(TAG, "Read measurement command not acknowledged");
-    return false;
+  if (this->read_words_(STCC4_CMD_READ_MEASUREMENT, raw_data, 4)) {
+    this->failed_cycles_ = 0;
+    this->publish_measurement_(raw_data);
+    if (continuous && !this->apply_compensation_(false))
+      this->set_error_(this->bus_error_());
+  } else {
+    // A CRC failure can empty the buffer. Preserve it even if subsequent attempts NACK.
+    crc_failed |= this->last_error_ == i2c::ERROR_CRC;
+    if (attempt < READ_ATTEMPTS) {
+      this->set_timeout(RETRY_DELAY_MS,
+                        [this, attempt, crc_failed]() { this->read_measurement_(attempt + 1, crc_failed); });
+      return;
+    }
+    this->set_error_(crc_failed ? "crc_mismatch" : "communication_failed");
+    ESP_LOGW(TAG, "Measurement unavailable after %u attempts", READ_ATTEMPTS);
+    // Count complete cycles only. Unnecessary restarts reset the initial bypass
+    // and postpone the first ASC state save (section 1.1.4).
+    if (continuous && ++this->failed_cycles_ >= STALL_CYCLES) {
+      ESP_LOGW(TAG, "Restarting continuous measurement after %u failed cycles", this->failed_cycles_);
+      this->failed_cycles_ = 0;
+      this->restart_continuous_();
+      return;
+    }
   }
-  delay(1);  // datasheet 3.4.3: 1 ms execution time
-  if (!this->read_data(raw_data, 4)) {
-    return false;  // no measurement available yet - caller retries
+  if (continuous) {
+    this->last_measurement_ms_ = millis();
+  } else {
+    this->sleep_();
   }
+  this->busy_ = false;
+}
 
-  // CO2 value is in ppm as int16 (can be negative during warm-up)
-  int16_t co2_raw = static_cast<int16_t>(raw_data[0]);
-  if (co2_raw >= 0 && this->co2_sensor_ != nullptr) {
+void STCC4Component::publish_measurement_(const uint16_t *raw_data) {
+  const uint16_t status = raw_data[3];
+#ifdef USE_TEXT_SENSOR
+  if (this->status_text_sensor_ != nullptr) {
+    char value[7];
+    snprintf(value, sizeof(value), "0x%04X", status);
+    publish_if_changed(this->status_text_sensor_, value);
+  }
+#endif
+  if (status & STATUS_TESTING)
+    ESP_LOGD(TAG, "STCC4 testing mode active, automatic calibration paused");
+
+  const int16_t co2_raw = int16_t(raw_data[0]);
+  const bool valid = co2_raw >= 380 && co2_raw <= 32000;  // D1 table 1, including the 390 ppm bypass
+  if (this->co2_sensor_ != nullptr && valid)
     this->co2_sensor_->publish_state(co2_raw);
-  }
-
-  // Temperature: -45 + 175 * (raw / 65535)
-  if (this->temperature_sensor_ != nullptr) {
-    this->temperature_sensor_->publish_state(-45.0f + (175.0f * raw_data[1]) / 65535.0f);
-  }
-
-  // Humidity: -6 + 125 * (raw / 65535)
-  if (this->humidity_sensor_ != nullptr) {
-    this->humidity_sensor_->publish_state(-6.0f + (125.0f * raw_data[2]) / 65535.0f);
-  }
-
-  this->status_clear_warning();
-  return true;
-}
-
-bool STCC4Component::update_rht_compensation_() {
-  if (this->temperature_source_ == nullptr || this->humidity_source_ == nullptr) {
-    return true;  // No compensation sources configured
-  }
-
-  float temperature = this->temperature_source_->state;
-  float humidity = this->humidity_source_->state;
-
-  if (std::isnan(temperature) || std::isnan(humidity)) {
-    return false;  // No valid data yet
-  }
-
-  // Convert to ticks using SHT4x formula:
-  // temperature = -45 + 175 * (ticks / 65535)
-  // humidity = -6 + 125 * (ticks / 65535)
-  //
-  // Clamp before casting. A source reading below -45 C or below -6 %RH makes these expressions
-  // negative, and converting a negative float to uint16_t is undefined behavior - in practice it
-  // writes a garbage compensation value the sensor will happily use. Both bounds are reachable:
-  // an SHT4x reports slightly negative humidity near 0 %RH, and reads out of range when faulty.
-  float temp_ticks_f = ((temperature + 45.0f) / 175.0f) * 65535.0f;
-  float humidity_ticks_f = ((humidity + 6.0f) / 125.0f) * 65535.0f;
-  uint16_t temp_ticks = static_cast<uint16_t>(clamp(temp_ticks_f, 0.0f, 65535.0f));
-  uint16_t humidity_ticks = static_cast<uint16_t>(clamp(humidity_ticks_f, 0.0f, 65535.0f));
-
-  uint16_t data[2] = {temp_ticks, humidity_ticks};
-  if (!this->write_command(STCC4_CMD_SET_RHT_COMPENSATION, data, 2)) {
-    ESP_LOGW(TAG, "Failed to set RHT compensation");
-    return false;
-  }
-
-  return true;
-}
-
-bool STCC4Component::update_ambient_pressure_compensation_(uint16_t pressure_in_hpa) {
-  // Pressure is sent as Pa / 2 (so hPa * 50)
-  uint16_t pressure_raw = pressure_in_hpa * 50;
-
-  if (!this->write_command(STCC4_CMD_SET_PRESSURE_COMPENSATION, pressure_raw)) {
-    ESP_LOGE(TAG, "Failed to set ambient pressure compensation");
-    return false;
-  }
-  ESP_LOGD(TAG, "Set ambient pressure compensation to %" PRIu16 " hPa", pressure_in_hpa);
-  return true;
-}
-
-bool STCC4Component::start_measurement_() {
-  if (!this->write_command(STCC4_CMD_START_CONTINUOUS_MEASUREMENT)) {
-    ESP_LOGE(TAG, "Failed to start continuous measurement");
-    this->status_set_warning();
-    return false;
-  }
-  ESP_LOGD(TAG, "Started continuous measurement");
-  return true;
+  if (this->temperature_sensor_ != nullptr)
+    this->temperature_sensor_->publish_state(temperature_in_ticks_to_c(raw_data[1]));
+  if (this->humidity_sensor_ != nullptr)
+    this->humidity_sensor_->publish_state(humidity_in_ticks_to_percent(raw_data[2]));
+  this->set_error_(valid ? nullptr : "measurement_invalid");
 }
 
 void STCC4Component::set_ambient_pressure_compensation(float pressure_in_hpa) {
-  this->ambient_pressure_ = static_cast<uint16_t>(pressure_in_hpa);
+  this->ambient_pressure_in_pa_2_ = pressure_in_hpa_to_pa_2(pressure_in_hpa);
 }
 
-}  // namespace stcc4
-}  // namespace esphome
+bool STCC4Component::apply_compensation_(bool force) {
+  // Use the last successfully written pair if a source is temporarily unavailable
+  // during recovery. A zero humidity tick cannot represent a valid 0–100 %RH value.
+  if (this->temperature_source_sensor_ != nullptr && this->humidity_source_sensor_ != nullptr) {
+    uint16_t t = this->temperature_in_ticks_;
+    uint16_t rh = this->humidity_in_ticks_;
+    const float temperature = this->temperature_source_sensor_->state;
+    const float humidity = this->humidity_source_sensor_->state;
+    if (std::isfinite(temperature) && std::isfinite(humidity)) {
+      t = temperature_in_c_to_ticks(temperature);
+      rh = humidity_in_percent_to_ticks(humidity);
+    }
+    if (rh != 0 && (force || t != this->temperature_in_ticks_ || rh != this->humidity_in_ticks_)) {
+      if (!this->write_rht_compensation_(t, rh))
+        return false;
+      this->temperature_in_ticks_ = t;
+      this->humidity_in_ticks_ = rh;
+    }
+  }
+
+  uint16_t pressure = this->ambient_pressure_in_pa_2_;
+  if (this->ambient_pressure_source_sensor_ != nullptr) {
+    const float hpa = this->ambient_pressure_source_sensor_->state;
+    if (std::isfinite(hpa)) {
+      if (hpa < 100.f || hpa > 10000.f) {
+        if (!this->ambient_pressure_unit_warning_logged_) {
+          ESP_LOGW(TAG, "Ignoring pressure %.2f, check sensor units (expected hPa)", hpa);
+          this->ambient_pressure_unit_warning_logged_ = true;
+        }
+      } else {
+        this->ambient_pressure_unit_warning_logged_ = false;
+        pressure = pressure_in_hpa_to_pa_2(hpa);
+      }
+    }
+  }
+
+  if (pressure != 0 && (force || pressure != this->ambient_pressure_in_pa_2_)) {
+    if (!this->write_ambient_pressure_compensation_(pressure))
+      return false;
+    this->ambient_pressure_in_pa_2_ = pressure;
+  }
+  return true;
+}
+
+bool STCC4Component::write_rht_compensation_(uint16_t temperature_in_ticks, uint16_t humidity_in_ticks) {
+  ESP_LOGVV(TAG, "Set RHT compensation: %f °C, %f %%RH", temperature_in_ticks_to_c(temperature_in_ticks),
+            humidity_in_ticks_to_percent(humidity_in_ticks));
+  const uint16_t data[2] = {temperature_in_ticks, humidity_in_ticks};
+  if (!this->write_command(STCC4_CMD_SET_RHT_COMPENSATION, data, 2)) {
+    ESP_LOGE(TAG, "Failed to set RHT compensation");
+    return false;
+  }
+  delayMicroseconds(COMMAND_TIME_US);
+  return true;
+}
+
+bool STCC4Component::write_ambient_pressure_compensation_(uint16_t pressure_in_pa_2) {
+  ESP_LOGVV(TAG, "Set pressure compensation: %f hPa", pressure_in_pa_2_to_hpa(pressure_in_pa_2));
+  if (!this->write_command(STCC4_CMD_SET_PRESSURE_COMPENSATION, pressure_in_pa_2)) {
+    ESP_LOGE(TAG, "Failed to set ambient pressure compensation");
+    return false;
+  }
+  delayMicroseconds(COMMAND_TIME_US);
+  return true;
+}
+
+}  // namespace esphome::stcc4

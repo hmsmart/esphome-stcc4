@@ -1,84 +1,140 @@
-# esphome-stcc4
+# STCC4 for ESPHome
 
-Files taken from [PR#14037](https://github.com/esphome/esphome/pull/14037), author is @will-tm
+This external component adds automatic recovery, optional diagnostics and low-power
+single shots to [ESPHome's STCC4 driver](https://github.com/esphome/esphome/tree/2026.11.3/esphome/components/stcc4).
+It keeps the configurable continuous polling interval and bare hPa settings used
+by earlier versions of this repository.
 
-## Features
-Add support for the Sensirion STCC4 miniature CO₂ sensor based on thermal conductivity measurement.
-The STCC4 features a dedicated I²C controller interface for an onboard SHT4x sensor, providing automatic temperature/humidity compensation and readings alongside CO₂ concentration. For boards without an onboard SHT4x, external RHT compensation is supported via temperature_source and humidity_source configuration options.
-Implementation details aligned with the official Sensirion embedded driver.
+## Quick start
 
-## Supported Microcontrollers
-
-Tested with:
-- ESP32 (wt32-eth01)
-
-## Usage
-### Step 1: Build a control circuit.
-Connect the power supply and the I2C from the microcontroller to the sensor. Be careful, the color of the wires may differ.
-
-### Step 2: Configure your ESPHome device with YAML
-See the file `example_stcc4.yaml`
-
-## Choosing an update interval
-
-**Continuous mode: use 5s or higher.** Avoid `update_interval: 1s`.
-
-In continuous mode the sensor samples on its own 1 s schedule, with an effective interval of
-1000 ms ± 150 ms (datasheet §3.4.1), and holds the most recent result until it is read out. Polling
-at 1 s puts the ESP clock and the sensor clock into a phase fight: a read that lands early is NACKed
-("no measurement data available", §3.4.3), and the retry that eventually succeeds 150 ms later
-empties the buffer 150 ms *after* the poll that requested it. The next poll then fires only 850 ms
-after that read and is early again — permanently. Readings still arrive, but every one of them costs
-two failed reads first.
-
-At 5 s or above, every poll finds data waiting and succeeds on the first attempt. This costs you
-nothing in signal quality: CO₂ response time is τ63% = 20 s (datasheet Table 1), so 1 s polling only
-resamples the same 20-second-smoothed value more often.
-
-### Recovery from a stalled measurement
-
-A sensor in continuous mode can stop measuring without the component being told — a brownout, or an
-I²C general call reset issued by another device on the bus, which every device that honours general
-call will act on (datasheet §3.4.10). The sensor then sits in idle, acknowledging its address but
-NACKing every read, and no amount of retrying will produce data.
-
-After **three consecutive update cycles** fail outright, the component stops the measurement, waits
-out the 1200 ms execution time (§3.4.2) and starts it again, logging a warning when it does. Because
-the trigger is counted in cycles rather than seconds, recovery takes three update intervals — fast
-at 5 s, slow if you poll rarely.
-
-It waits for three cycles rather than reacting to the first on purpose. Restarting a measurement
-reinitializes the bypass phase and the timer for the first ASC state save whenever the sensor is
-within its first hour of operation (§1.1.4), so a flaky bus that restarted the measurement every
-cycle would pin the sensor at its 390 ppm bypass output and prevent it ever calibrating — a quieter
-and worse failure than the one being recovered from.
-
-**Single shot mode: use between 5s and 600s.** The automatic self-calibration algorithm assumes a
-sampling interval in this range (datasheet §3.4.6); intervals outside it degrade calibration over
-time. 10 s is the datasheet's reference figure for the specified accuracy and average current.
-
-In single shot mode the sensor is held in sleep mode between measurements and woken only for the
-~700 ms it takes to measure and read out, following the sequence in datasheet §3.4.6. Sleep draws
-1 µA against 55 µA for idle and 950 µA for continuous mode (datasheet Table 3), so a longer update
-interval directly buys battery life. Compensation values and calibration state survive sleep
-(§3.4.7) and are not re-sent on each wake.
-
-### On-demand measurements
-
-`update_interval: never` is accepted in single shot mode. It disables automatic polling and leaves
-the sensor asleep until something triggers a measurement explicitly:
+[example_stcc4.yaml](example_stcc4.yaml) is a standalone ESP32-S3 configuration.
+Adjust its I²C pins for your board. To use this checkout in an existing firmware,
+point ESPHome at the local `components` directory and remove any other external
+source for `stcc4`, including `github://pr#14037`.
 
 ```yaml
-binary_sensor:
-  - platform: gpio
-    pin: GPIO0
-    on_press:
-      - component.update: my_stcc4
+external_components:
+  - source:
+      type: local
+      path: components  # relative to the YAML file, or use an absolute path
+    components: [stcc4]
+
+sensor:
+  - platform: stcc4
+    id: room_air
+    co2:
+      name: CO2
+    temperature:
+      name: Temperature
+    humidity:
+      name: Humidity
+    update_interval: 10s
+
+text_sensor:
+  - platform: stcc4
+    id: room_air
+    sensor_status:
+      name: STCC4 Status
+    last_error:
+      name: STCC4 Last Error
+    self_test_result:
+      name: STCC4 Self-Test
 ```
 
-The 5s–600s bound is not enforced at validation time in this case, because the real sampling
-cadence lives in your automation rather than in the config. It still applies: if you trigger
-measurements further apart than 600 s, self-calibration degrades exactly as it would with a
-too-long update interval. The component measures the gap between single shot measurements at
-runtime and logs a warning when it exceeds 600 s, so this shows up in the log rather than silently
-in the readings weeks later.
+The default I²C address is `0x64`. Use `0x65` when ADDR is tied to VDD.
+The sensor supports bus speeds up to 1 MHz. For multiple STCC4s, give each
+sensor its own ID and use that same ID in its diagnostic block.
+
+## Continuous measurement and recovery
+
+The default `measurement_mode: continuous` samples internally every second.
+`update_interval` controls how often ESPHome reads and publishes the latest sample.
+It defaults to 60s and accepts intervals of at least 1s or `never` for manual reads.
+A 5–10s interval gives a quick response to stalls without frequent bus traffic.
+
+The driver waits at least one second after START or a completed read cycle.
+An early read can be NACKed while the next sample is still in progress. ESPHome
+retries twice at 150 ms intervals. Any successful read clears the failed-cycle count.
+
+After **three consecutive failed cycles** the driver sends STOP to the STCC4,
+waits 1.5s, restores compensation and sends START. A failed restart is retried
+after a 5s pause. A good measurement clears the warning. Recovery never issues
+a general-call reset to the entire bus or a factory reset. With manual reads,
+only requested cycles count toward recovery.
+
+The three-cycle threshold avoids restarting for brief timing errors. During the
+first hour of operation a restart can repeat the initial 390 ppm bypass and
+delay the first automatic self-calibration (ASC) save. The bypass normally lasts
+20s in continuous mode or two single shots. ASC assumes exposure to fresh air
+around 400 ppm at least weekly. See sections 1.1 and 3.4 of the
+[Sensirion D1 datasheet](https://sensirion.com/media/documents/6AED4B15/69295E41/CD_DS_STCC4_D1.pdf).
+
+## Single shots
+
+Set `measurement_mode: single_shot` with `update_interval: 10s` for the
+datasheet's reference cadence. The allowed automatic range is 5–600s. For
+on-demand sampling use `update_interval: never` and trigger `component.update: room_air`.
+Keep the same 5–600s cadence for ASC. Overlapping triggers are ignored.
+
+Each shot wakes the chip, restores compensation, starts the measurement,
+waits 550 ms, reads the result and returns to sleep even after read failure.
+Sleep retains settings, but a power interruption between shots can erase them.
+Restoring the configured values on wake covers both cases.
+
+## Compensation
+
+- **SHT4x wired to the STCC4** — Leave out `temperature_source` and
+  `humidity_source`. The STCC4 manages the SHT4x at address `0x44` on its
+  dedicated controller pads. If the boot test detects this wiring, the driver
+  ignores any configured external temperature and humidity inputs.
+- **SHT4x wired to the ESP** — Set both `temperature_source` and `humidity_source`
+  to the temperature and humidity entity IDs from the **same** sensor.
+  Without either source of compensation the STCC4 defaults to 25 °C and 50 %RH.
+- **Pressure** — Use one of `ambient_pressure_compensation: 993 mbar`
+  (equivalently `993` or `0.993 bar`) or `ambient_pressure_compensation_source: pressure_id`.
+  The live source must report local pressure in hPa. The input range is 400–1100 hPa.
+  Continuous mode follows changed inputs and restores them on restart even
+  if the readings haven't changed.
+
+## Startup and diagnostics
+
+The driver verifies product ID `0x0901018A` and runs an idle self-test before
+measuring. It retries communication failures up to three setup attempts.
+The test requires stable power and environmental conditions and takes about
+360 ms. Use `self_test_on_boot: false` to skip it. With the test disabled,
+only configure external temperature and humidity if the STCC4 has no attached SHT4x.
+
+All three text sensors are optional. Omit the entire `text_sensor` block if unused.
+
+| Key | Meaning |
+| --- | --- |
+| `sensor_status` | Raw status from the last CRC-checked measurement, such as `0x0000`. Bit `0x0040` means testing mode is active and ASC is paused. The driver leaves this setting alone. |
+| `last_error` | `none`, `communication_failed`, `crc_mismatch`, `measurement_invalid`, `unsupported_product` or `self_test_failed`. Successful setup or a good measurement clears the error. |
+| `self_test_result` | Boot result with the raw word, such as `passed (0x0010)`, `failed (0x0020)` or `disabled`. Later measurements leave it intact. |
+
+Both `0x0000` and `0x0010` pass. The latter indicates no SHT4x on the STCC4's
+controller pads. Other results stop initialization. The logs identify supply,
+debug and memory faults. For a memory error, review section 3.4.12 before
+resetting hardware. A software general-call reset can affect other devices on
+the same bus. A sensor power cycle followed by a fresh boot repeats the test.
+
+## Verification and credits
+
+With ESPHome installed in your Python environment and a C++20 compiler available,
+run the following from the repository root.
+
+```sh
+python -m unittest discover -s tests -v
+esphome config example_stcc4.yaml
+esphome compile example_stcc4.yaml
+```
+
+The host tests use ESPHome's sensor and Sensirion CRC code with a simulated
+clock and I²C bus. They exercise startup failures, retry timing, recovery,
+compensation, diagnostics and sleep. They cannot verify physical hardware.
+
+Based on [ESPHome 2026.11.3](https://github.com/esphome/esphome/pull/19434)
+by @j9brown and [earlier work by @will-tm](https://github.com/esphome/esphome/pull/14037).
+The diagnostic settings and self-test are adapted from
+[John Romkey's component](https://github.com/romkey/esphome-stcc4/tree/a740d9ef0e41b727339a187f8b9b24ea1acb2fbd).
+See [third-party notices](THIRD_PARTY.md) and the [GPLv3 license](LISENCE).

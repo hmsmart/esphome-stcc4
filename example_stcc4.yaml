@@ -1,26 +1,49 @@
-sensor:
-  # SHT4x for external RHT compensation (boards without onboard SHT4x)
-  - platform: sht4x
-    i2c_id: i2c_bus
-    temperature:
-      name: SHT4x Temperature
-      id: sht4x_temperature
-    humidity:
-      name: SHT4x Humidity
-      id: sht4x_humidity
+# Standalone ESP32-S3 example. Adjust the pins to match your board.
+esphome:
+  name: stcc4-example
 
-  # STCC4 CO2 sensor with onboard temperature/humidity and external compensation
+esp32:
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [stcc4]
+
+i2c:
+  id: i2c_bus
+  sda: GPIO8
+  scl: GPIO9
+  frequency: 400kHz
+
+sensor:
+  # This example assumes an SHT4x on the STCC4's own controller pads.
   - platform: stcc4
-    i2c_id: i2c_bus
     id: stcc4_sensor
+    i2c_id: i2c_bus
     co2:
       name: STCC4 CO2
     temperature:
       name: STCC4 Temperature
     humidity:
       name: STCC4 Humidity
-    temperature_source: sht4x_temperature
-    humidity_source: sht4x_humidity
     measurement_mode: continuous
-    ambient_pressure_compensation: 1013
-    update_interval: 60s
+    update_interval: 10s
+    self_test_on_boot: true
+    # Optional. Set this to the actual local pressure or use a sensor source.
+    # ambient_pressure_compensation: 993 mbar
+
+text_sensor:
+  - platform: stcc4
+    id: stcc4_sensor
+    sensor_status:
+      name: STCC4 Status
+    last_error:
+      name: STCC4 Last Error
+    self_test_result:
+      name: STCC4 Self-Test

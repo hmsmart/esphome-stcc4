@@ -1,7 +1,10 @@
+# Based on ESPHome's STCC4 platform (2026.11.3, @j9brown and @will-tm).
 import esphome.codegen as cg
-from esphome.components import i2c, sensirion_common, sensor
 import esphome.config_validation as cv
+from esphome.components import i2c, sensirion_common, sensor
+from esphome.components.const import CONF_HUMIDITY_SOURCE
 from esphome.const import (
+    CONF_ADDRESS,
     CONF_AMBIENT_PRESSURE_COMPENSATION,
     CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE,
     CONF_CO2,
@@ -17,66 +20,74 @@ from esphome.const import (
     ICON_MOLECULE_CO2,
     ICON_THERMOMETER,
     ICON_WATER_PERCENT,
+    SCHEDULER_DONT_RUN,
     STATE_CLASS_MEASUREMENT,
     UNIT_CELSIUS,
     UNIT_PARTS_PER_MILLION,
     UNIT_PERCENT,
 )
+from esphome.types import ConfigType
 
-CODEOWNERS = ["@will-tm"]
 DEPENDENCIES = ["i2c"]
 AUTO_LOAD = ["sensirion_common"]
+
+CONF_SELF_TEST_ON_BOOT = "self_test_on_boot"
 
 stcc4_ns = cg.esphome_ns.namespace("stcc4")
 STCC4Component = stcc4_ns.class_(
     "STCC4Component", cg.PollingComponent, sensirion_common.SensirionI2CDevice
 )
 
-MeasurementMode = stcc4_ns.enum("MeasurementMode")
-CONF_HUMIDITY_SOURCE = "humidity_source"
+MeasurementMode = stcc4_ns.enum("MeasurementMode", is_class=True)
 
 MEASUREMENT_MODE_OPTIONS = {
     "continuous": MeasurementMode.CONTINUOUS,
     "single_shot": MeasurementMode.SINGLE_SHOT,
 }
 
-# Datasheet 3.4.6 step 6: single shot mode expects a sampling interval between 5s and 600s
-SINGLE_SHOT_MIN_INTERVAL_MS = 5_000
-SINGLE_SHOT_MAX_INTERVAL_MS = 600_000
 
-# "never" disables automatic polling entirely; measurements are then driven by the component.update
-# action. Resolved from the validator rather than hardcoded so it tracks the sentinel ESPHome uses.
-NEVER_INTERVAL_MS = cv.update_interval("never").total_milliseconds
+def _pressure_in_hpa(value) -> float:
+    """Accept legacy bare hPa and ESPHome pressure values in bar or mbar."""
+    if isinstance(value, bool):
+        raise cv.Invalid("Expected a pressure, got a boolean")
+    try:
+        pressure = cv.float_(value)
+    except cv.Invalid:
+        # Only a bare number can use the legacy convention. For example,
+        # "993 bar" must fail even though a bare 993 means 993 hPa.
+        pressure = cv.pressure(value)
+    else:
+        if 400 <= pressure <= 1100:
+            return pressure
+    if not 0.4 <= pressure <= 1.1:
+        raise cv.Invalid("Expected 400–1100 hPa (bare number) or 0.4–1.1 bar")
+    return pressure * 1000
 
 
-def _validate_single_shot_interval(config):
-    """Bound update_interval in single shot mode.
-
-    Outside the 5s-600s window the automatic self-calibration algorithm degrades. That failure is
-    silent and takes days to become visible in the readings, so it is worth rejecting at validation
-    time rather than letting it run. Continuous mode is unconstrained: it drives its own 1s
-    sampling and update_interval only controls how often the buffered result is read out.
-    """
-    if config[CONF_MEASUREMENT_MODE] != "single_shot":
-        return config
+def validate_config(config: ConfigType) -> ConfigType:
+    if config[CONF_ADDRESS] not in (0x64, 0x65):
+        raise cv.Invalid("STCC4 address must be 0x64 or 0x65", path=[CONF_ADDRESS])
 
     interval_ms = config[CONF_UPDATE_INTERVAL].total_milliseconds
-    if interval_ms == NEVER_INTERVAL_MS:
-        # Automatic polling is off and measurements come from the component.update action, so the
-        # real sampling cadence lives in the user's automation and cannot be checked here. The
-        # datasheet constraint still applies to how often they actually trigger it.
+    if interval_ms == SCHEDULER_DONT_RUN:
         return config
 
-    if not SINGLE_SHOT_MIN_INTERVAL_MS <= interval_ms <= SINGLE_SHOT_MAX_INTERVAL_MS:
+    if config[CONF_MEASUREMENT_MODE] == "continuous":
+        if interval_ms < 1000:
+            raise cv.Invalid(
+                "STCC4 produces one sample per second. Use at least 1s or never",
+                path=[CONF_UPDATE_INTERVAL],
+            )
+    elif not 5000 <= interval_ms <= 600_000:
+        # The STCC4 self-calibration algorithm assumes this range (§3.4.6).
         raise cv.Invalid(
-            f"update_interval must be between 5s and 600s in single_shot measurement mode, "
-            f"got {interval_ms / 1000:g}s. The sensor's automatic self-calibration assumes a "
-            f"sampling interval in this range (datasheet 3.4.6).",
+            "Single-shot mode requires 5s to 600s or never for manual updates",
             path=[CONF_UPDATE_INTERVAL],
         )
     return config
 
-CONFIG_SCHEMA = cv.All(
+
+CONFIG_SCHEMA = (
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(STCC4Component),
@@ -101,61 +112,57 @@ CONFIG_SCHEMA = cv.All(
                 device_class=DEVICE_CLASS_HUMIDITY,
                 state_class=STATE_CLASS_MEASUREMENT,
             ),
-            cv.Optional(CONF_TEMPERATURE_SOURCE): cv.use_id(sensor.Sensor),
-            cv.Optional(CONF_HUMIDITY_SOURCE): cv.use_id(sensor.Sensor),
-            # Range the sensor accepts, in hPa (datasheet 3.4.5: 40'000 - 110'000 Pa). cv.pressure
-            # alone does not range check, so an out-of-range value would reach the uint16_t cast in
-            # set_ambient_pressure_compensation() unvalidated.
-            cv.Optional(CONF_AMBIENT_PRESSURE_COMPENSATION): cv.All(
-                cv.pressure, cv.Range(min=400, max=1100)
-            ),
-            cv.Optional(CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE): cv.use_id(
+            cv.Inclusive(CONF_TEMPERATURE_SOURCE, "rht_compensation"): cv.use_id(
                 sensor.Sensor
             ),
+            cv.Inclusive(CONF_HUMIDITY_SOURCE, "rht_compensation"): cv.use_id(
+                sensor.Sensor
+            ),
+            cv.Exclusive(
+                CONF_AMBIENT_PRESSURE_COMPENSATION, "ambient_pressure_compensation"
+            ): _pressure_in_hpa,
+            cv.Exclusive(
+                CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE,
+                "ambient_pressure_compensation",
+            ): cv.use_id(sensor.Sensor),
+            cv.Optional(CONF_SELF_TEST_ON_BOOT, default=True): cv.boolean,
             cv.Optional(CONF_MEASUREMENT_MODE, default="continuous"): cv.enum(
                 MEASUREMENT_MODE_OPTIONS, lower=True
             ),
         }
     )
     .extend(cv.polling_component_schema("60s"))
-    .extend(i2c.i2c_device_schema(0x64)),
-    _validate_single_shot_interval,
+    .extend(i2c.i2c_device_schema(0x64))
+    .add_extra(validate_config)
 )
 
-SENSOR_MAP = {
-    CONF_CO2: "set_co2_sensor",
-    CONF_TEMPERATURE: "set_temperature_sensor",
-    CONF_HUMIDITY: "set_humidity_sensor",
-}
+FINAL_VALIDATE_SCHEMA = i2c.final_validate_device_schema("stcc4", max_frequency="1MHz")
 
 
-async def to_code(config):
+async def to_code(config: ConfigType) -> None:
+    # The combined i2c.new_i2c_component helper is absent in ESPHome 2026.10.
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await i2c.register_i2c_device(var, config)
 
-    for key, func_name in SENSOR_MAP.items():
+    sensors = sensor.sub_sensors(config)
+    await sensors(CONF_CO2, var.set_co2_sensor)
+    await sensors(CONF_TEMPERATURE, var.set_temperature_sensor)
+    await sensors(CONF_HUMIDITY, var.set_humidity_sensor)
+
+    for key, setter in (
+        (CONF_TEMPERATURE_SOURCE, var.set_temperature_source_sensor),
+        (CONF_HUMIDITY_SOURCE, var.set_humidity_source_sensor),
+        (
+            CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE,
+            var.set_ambient_pressure_source_sensor,
+        ),
+    ):
         if key in config:
-            sens = await sensor.new_sensor(config[key])
-            cg.add(getattr(var, func_name)(sens))
+            cg.add(setter(await cg.get_variable(config[key])))
 
-    if CONF_TEMPERATURE_SOURCE in config:
-        sens = await cg.get_variable(config[CONF_TEMPERATURE_SOURCE])
-        cg.add(var.set_temperature_source(sens))
+    if (pressure := config.get(CONF_AMBIENT_PRESSURE_COMPENSATION)) is not None:
+        cg.add(var.set_ambient_pressure_compensation(pressure))
 
-    if CONF_HUMIDITY_SOURCE in config:
-        sens = await cg.get_variable(config[CONF_HUMIDITY_SOURCE])
-        cg.add(var.set_humidity_source(sens))
-
-    if CONF_AMBIENT_PRESSURE_COMPENSATION in config:
-        cg.add(
-            var.set_ambient_pressure_compensation(
-                config[CONF_AMBIENT_PRESSURE_COMPENSATION]
-            )
-        )
-
-    if CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE in config:
-        sens = await cg.get_variable(config[CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE])
-        cg.add(var.set_ambient_pressure_source(sens))
-
+    cg.add(var.set_self_test_on_boot(config[CONF_SELF_TEST_ON_BOOT]))
     cg.add(var.set_measurement_mode(config[CONF_MEASUREMENT_MODE]))
