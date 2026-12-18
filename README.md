@@ -66,9 +66,21 @@ the sample. A usable reading clears the streak, including the 390 ppm bypass.
 
 After **three consecutive failed cycles** the driver sends STOP to the STCC4,
 waits 1.5s, restores compensation and sends START. A failed restart is retried
-after a 5s pause. A good measurement clears the warning. Recovery never issues
-a general-call reset to the entire bus or a factory reset. With manual reads,
+after a 5s pause. A good measurement clears the warning. With manual reads,
 only requested cycles count toward recovery.
+
+**Optional general-call reset** is off by default. Set
+`allow_general_call_reset: true` on the continuous `sensor` entry only if
+every device on that I²C bus can safely reset together. After three consecutive
+failed restarts the driver broadcasts byte `0x06` to address `0x00`. This can
+reset **other devices** that respond to the general call. The driver never
+sends a factory reset.
+
+The STCC4 deliberately NACKs the reset (datasheet §3.4.10). After at least
+10 ms the driver checks the product ID and CRC, restores compensation and
+starts measurement. If communication still fails, it retries the normal
+restart with ID verification after 30s. A usable sample re-arms the broadcast.
+A bus held low may still need a power cycle.
 
 The three-cycle threshold avoids restarting for brief timing errors. During the
 first hour of operation a restart can repeat the initial 390 ppm bypass and

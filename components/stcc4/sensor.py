@@ -34,6 +34,7 @@ from esphome.types import ConfigType
 DEPENDENCIES = ["i2c"]
 AUTO_LOAD = ["sensirion_common"]
 
+CONF_ALLOW_GENERAL_CALL_RESET = "allow_general_call_reset"
 CONF_CRC_ERROR_COUNT = "crc_error_count"
 CONF_SELF_TEST_ON_BOOT = "self_test_on_boot"
 
@@ -71,6 +72,12 @@ def _pressure_in_hpa(value) -> float:
 def validate_config(config: ConfigType) -> ConfigType:
     if config[CONF_ADDRESS] not in (0x64, 0x65):
         raise cv.Invalid("STCC4 address must be 0x64 or 0x65", path=[CONF_ADDRESS])
+
+    if config[CONF_ALLOW_GENERAL_CALL_RESET] and config[CONF_MEASUREMENT_MODE] != "continuous":
+        raise cv.Invalid(
+            "General-call recovery requires continuous measurement mode",
+            path=[CONF_ALLOW_GENERAL_CALL_RESET],
+        )
 
     interval_ms = config[CONF_UPDATE_INTERVAL].total_milliseconds
     if interval_ms == SCHEDULER_DONT_RUN:
@@ -135,6 +142,7 @@ CONFIG_SCHEMA = (
                 CONF_AMBIENT_PRESSURE_COMPENSATION_SOURCE,
                 "ambient_pressure_compensation",
             ): cv.use_id(sensor.Sensor),
+            cv.Optional(CONF_ALLOW_GENERAL_CALL_RESET, default=False): cv.boolean,
             cv.Optional(CONF_SELF_TEST_ON_BOOT, default=True): cv.boolean,
             cv.Optional(CONF_MEASUREMENT_MODE, default="continuous"): cv.enum(
                 MEASUREMENT_MODE_OPTIONS, lower=True
@@ -175,5 +183,6 @@ async def to_code(config: ConfigType) -> None:
     if (pressure := config.get(CONF_AMBIENT_PRESSURE_COMPENSATION)) is not None:
         cg.add(var.set_ambient_pressure_compensation(pressure))
 
+    cg.add(var.set_allow_general_call_reset(config[CONF_ALLOW_GENERAL_CALL_RESET]))
     cg.add(var.set_self_test_on_boot(config[CONF_SELF_TEST_ON_BOOT]))
     cg.add(var.set_measurement_mode(config[CONF_MEASUREMENT_MODE]))

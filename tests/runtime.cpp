@@ -61,7 +61,7 @@ struct Fixture : i2c::I2CBus {
   sensor::Sensor co2, pressure, temperature, humidity;
   text_sensor::TextSensor status, error, test;
   uint16_t product = 0x018A, self_test = 0, ppm = 725, status_word = 0, fail_next_write = 0;
-  unsigned nacks = 0, bad_crc = 0;
+  unsigned nacks = 0, bad_crc = 0, pressure_timeouts = 0;
   uint16_t bad_crc_command = 0;
   bool lost_continuous_mode = false;
   std::vector<uint16_t> commands;
@@ -83,7 +83,15 @@ struct Fixture : i2c::I2CBus {
 
   // Assert the D1 command timings at the wire, including the intentionally NACKed wake byte.
   i2c::ErrorCode write_readv(uint8_t address, const uint8_t *tx, size_t nw, uint8_t *rx, size_t nr) override {
-    assert(address == 0x64 && millis() >= ready_at);
+    assert(millis() >= ready_at);
+    if (address == 0) {
+      assert(nw == 1 && tx[0] == 0x06 && !nr);
+      times.push_back(millis());
+      commands.push_back(tx[0]);
+      ready_at = millis() + 10;
+      return i2c::ERROR_NOT_ACKNOWLEDGED;
+    }
+    assert(address == 0x64);
     if (nw) {
       assert(!nr && (nw == 1 || nw == 2 || nw == 5 || nw == 8));
       times.push_back(millis());
@@ -94,6 +102,10 @@ struct Fixture : i2c::I2CBus {
         return i2c::ERROR_NOT_ACKNOWLEDGED;
       }
       assert(commands.back() != 0);
+      if (commands.back() == 0xE016 && pressure_timeouts) {
+        --pressure_timeouts;
+        return i2c::ERROR_TIMEOUT;
+      }
       if (commands.back() == fail_next_write) {
         fail_next_write = 0;
         return i2c::ERROR_NOT_ACKNOWLEDGED;
@@ -335,6 +347,61 @@ static void continuous(bool dynamic_pressure) {
   }
 }
 
+static void general_call_recovery() {
+  auto stall = [](Fixture &f, unsigned failures) {
+    f.lost_continuous_mode = true;
+    f.pressure_timeouts = failures;
+    for (int i = 0; i < 3; ++i)
+      f.poll();
+  };
+  for (bool enabled : {false, true}) {
+    Fixture f;
+    f.driver.set_ambient_pressure_compensation(993);
+    if (enabled)
+      f.driver.set_allow_general_call_reset(true);
+    f.boot();
+    stall(f, 2);  // A successful ordinary restart breaks the failure streak.
+    assert(std::count(f.commands.begin(), f.commands.end(), 0x06) == 0);
+    f.poll();
+    const auto base = f.commands.size();
+    stall(f, 3);
+    const auto next = base + 9 + 3 * 2;  // Nine reads and three STOP/pressure pairs.
+    assert(f.commands.at(next) == (enabled ? 0x06 : 0x3F86));
+    if (enabled) {
+      assert(f.commands.at(next + 1) == 0x365B && f.times[next + 1] - f.times[next] >= 10);
+      assert(std::count(f.commands.begin(), f.commands.end(), 0x278C) == 1);
+    }
+    assert(f.commands[f.commands.size() - 2] == 0xE016 && f.commands.back() == 0x218B);
+    assert(f.pressures.back() == 49650 && f.driver.status_has_warning());
+    f.poll();
+    assert(f.co2.state == 725 && !f.driver.status_has_warning());
+    if (!enabled)
+      continue;
+
+    // A new outage can reset once. Even if ID verification and subsequent
+    // restarts fail, keep retrying with backoff without another broadcast.
+    f.bad_crc = 1;
+    f.bad_crc_command = 0x365B;
+    stall(f, 7);
+    assert(std::count(f.commands.begin(), f.commands.end(), 0x06) == 2);
+    auto pos = std::find(f.commands.begin() + next + 1, f.commands.end(), 0x06) - f.commands.begin();
+    assert(f.commands.at(pos + 1) == 0x365B && f.commands.at(pos + 2) == 0x3F86);
+    assert(f.times[pos + 2] - f.times[pos + 1] >= 30000);
+    assert(f.commands.at(pos + 3) == 0x365B && f.commands.back() == 0x218B);
+    f.poll();
+    assert(!f.driver.status_has_warning());
+  }
+
+  Fixture wrong;
+  wrong.driver.set_ambient_pressure_compensation(993);
+  wrong.driver.set_allow_general_call_reset(true);
+  wrong.boot();
+  wrong.product = 0x1234;
+  stall(wrong, 3);
+  assert(wrong.driver.is_failed() && wrong.error.state == "unsupported_product");
+  assert(wrong.commands.back() == 0x365B);
+}
+
 static void invalid_co2_recovery() {
   Fixture f;
   f.driver.set_ambient_pressure_compensation(993);
@@ -442,6 +509,7 @@ int main() {
   crc_diagnostics();
   continuous(false);
   continuous(true);
+  general_call_recovery();
   external_compensation();
   single_shot();
 }

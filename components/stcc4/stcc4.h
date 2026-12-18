@@ -36,16 +36,19 @@ class STCC4Component final : public PollingComponent, public sensirion_common::S
 
   void set_ambient_pressure_compensation(float pressure_in_hpa);
   void set_measurement_mode(MeasurementMode mode) { this->measurement_mode_ = mode; }
+  void set_allow_general_call_reset(bool enabled) { this->allow_general_call_reset_ = enabled; }
   void set_self_test_on_boot(bool enabled) { this->self_test_on_boot_ = enabled; }
 
  protected:
   void begin_setup_();
+  bool check_product_();
   void identify_();
   void read_self_test_();
   void retry_setup_();
   void finish_setup_();
   bool start_continuous_();
   void restart_continuous_();
+  void resume_continuous_();
   void begin_single_shot_();
   bool sleep_();
   bool read_words_(uint16_t command, uint16_t *words, uint8_t count);
@@ -67,6 +70,9 @@ class STCC4Component final : public PollingComponent, public sensirion_common::S
   uint16_t ambient_pressure_in_pa_2_{0};
   uint8_t setup_attempts_{0};
   uint8_t failed_cycles_{0};
+  uint8_t failed_restarts_{0};
+  bool allow_general_call_reset_{false};
+  bool reset_attempted_{false};
   bool self_test_on_boot_{true};
   bool busy_{true};
   bool ambient_pressure_unit_warning_logged_{false};

@@ -25,6 +25,15 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(cv.Invalid):
             sensor({"address": 0x66})
 
+    def test_general_call_reset_is_opt_in_and_continuous_only(self):
+        key = "allow_general_call_reset"
+        self.assertFalse(sensor({})[key])
+        self.assertTrue(sensor({key: True})[key])
+        with self.assertRaises(cv.Invalid):
+            sensor({key: "maybe"})
+        with self.assertRaises(cv.Invalid):
+            sensor({key: True, "measurement_mode": "single_shot", "update_interval": "never"})
+
     def test_polling_intervals(self):
         for mode, valid, invalid in (
             ("continuous", ["1s", "60s", "never"], ["999ms"]),

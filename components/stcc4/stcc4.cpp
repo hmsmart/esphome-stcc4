@@ -39,6 +39,8 @@ static constexpr uint32_t SELF_TEST_TIME_MS = 360 + 1;
 static constexpr uint32_t COMMAND_TIME_US = 1000;
 static constexpr uint8_t READ_ATTEMPTS = 3;
 static constexpr uint8_t STALL_CYCLES = 3;
+static constexpr uint8_t RESTART_LIMIT = 3;
+static constexpr uint32_t RESET_TIME_MS = 10 + 1;  // D1 section 3.4.10 plus scheduler margin
 static constexpr uint8_t FAST_SETUP_ATTEMPTS = 3;
 static constexpr uint32_t SETUP_BACKOFF_MS = 30000;
 static constexpr uint16_t STATUS_TESTING = 0x0040;  // Byte 10, second most significant bit (3.4.13)
@@ -136,12 +138,10 @@ bool STCC4Component::read_response_(uint16_t *words, uint8_t count) {
   return false;
 }
 
-void STCC4Component::identify_() {
+bool STCC4Component::check_product_() {
   uint16_t raw_product_id[6];
-  if (!this->read_words_(STCC4_CMD_GET_PRODUCT_ID, raw_product_id, 6)) {
-    this->retry_setup_();
-    return;
-  }
+  if (!this->read_words_(STCC4_CMD_GET_PRODUCT_ID, raw_product_id, 6))
+    return false;
   const uint32_t product_id = (uint32_t(raw_product_id[0]) << 16) | raw_product_id[1];
   const uint64_t serial_number = (uint64_t(raw_product_id[2]) << 48) | (uint64_t(raw_product_id[3]) << 32) |
                                  (uint64_t(raw_product_id[4]) << 16) | raw_product_id[5];
@@ -149,6 +149,15 @@ void STCC4Component::identify_() {
   if (product_id != STCC4_PRODUCT_ID) {
     this->set_error_("unsupported_product");
     this->mark_failed(LOG_STR("Unsupported product ID"));
+    return false;
+  }
+  return true;
+}
+
+void STCC4Component::identify_() {
+  if (!this->check_product_()) {
+    if (!this->is_failed())
+      this->retry_setup_();
     return;
   }
 
@@ -241,19 +250,36 @@ bool STCC4Component::start_continuous_() {
 }
 
 void STCC4Component::restart_continuous_() {
-  // START isn't legal during measurement. STOP first even when we suspect the
-  // device is already idle. No general-call reset: that also resets other chips.
+  // START isn't legal during measurement. STOP first even if the device may be idle.
   this->write_command(STCC4_CMD_STOP_CONTINUOUS_MEASUREMENT);
-  this->set_timeout(STOP_TIME_MS, [this]() {
-    if (!this->start_continuous_()) {
-      ESP_LOGW(TAG, "Continuous restart failed, retrying in 5 s");
-      this->set_error_(this->bus_error_());
-      this->set_timeout(5000, [this]() { this->restart_continuous_(); });
-      return;
-    }
-    // Keep the warning until a real measurement confirms recovery.
+  this->set_timeout(STOP_TIME_MS, [this]() { this->resume_continuous_(); });
+}
+
+void STCC4Component::resume_continuous_() {
+  // After a broadcast, verify identity before restoring compensation. Don't run
+  // boot self-test or register another set of compensation callbacks.
+  if ((!this->reset_attempted_ || this->check_product_()) && this->start_continuous_()) {
+    this->failed_restarts_ = 0;
     this->busy_ = false;
-  });
+    return;  // Only a usable sample clears the warning and re-arms the broadcast.
+  }
+  if (this->is_failed())
+    return;  // A CRC-checked ID identified a different product.
+
+  this->set_error_(this->bus_error_());
+  if (this->allow_general_call_reset_ && !this->reset_attempted_ && ++this->failed_restarts_ >= RESTART_LIMIT) {
+    this->reset_attempted_ = true;
+    ESP_LOGW(TAG, "Three restarts failed, sending I2C general-call reset to the entire bus");
+    // D1 section 3.4.10: one raw byte to address 0. The STCC4 deliberately
+    // NACKs the reset, so the product ID read determines success.
+    constexpr uint8_t reset = 0x06;
+    this->bus_->write_readv(0x00, &reset, 1, nullptr, 0);
+    this->set_timeout(RESET_TIME_MS, [this]() { this->resume_continuous_(); });
+    return;
+  }
+  const uint32_t retry_ms = this->reset_attempted_ ? 30000 : 5000;
+  ESP_LOGW(TAG, "Continuous restart failed, retrying in %" PRIu32 " ms", retry_ms);
+  this->set_timeout(retry_ms, [this]() { this->restart_continuous_(); });
 }
 
 void STCC4Component::dump_config() {
@@ -262,6 +288,7 @@ void STCC4Component::dump_config() {
   ESP_LOGCONFIG(TAG, "  Measurement mode: %s",
                 this->measurement_mode_ == MeasurementMode::CONTINUOUS ? LOG_STR_LITERAL("Continuous (1s)")
                                                                        : LOG_STR_LITERAL("Single shot"));
+  ESP_LOGCONFIG(TAG, "  General-call reset on stall: %s", YESNO(this->allow_general_call_reset_));
   ESP_LOGCONFIG(TAG, "  Self-test on boot: %s", YESNO(this->self_test_on_boot_));
   if (this->ambient_pressure_source_sensor_ != nullptr) {
     ESP_LOGCONFIG(TAG, "  Dynamic ambient pressure compensation");
@@ -358,6 +385,7 @@ void STCC4Component::read_measurement_(uint8_t attempt, bool crc_failed) {
     // Count complete cycles only. A valid CRC alone doesn't mean CO2 is usable.
     if (usable) {
       this->failed_cycles_ = 0;
+      this->reset_attempted_ = false;
     } else if (++this->failed_cycles_ >= STALL_CYCLES) {
       ESP_LOGW(TAG, "Restarting continuous measurement after %u failed cycles", this->failed_cycles_);
       this->failed_cycles_ = 0;
